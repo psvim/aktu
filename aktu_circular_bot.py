@@ -31,6 +31,7 @@ import json
 import os
 import random
 import re
+import shlex
 import signal
 import subprocess
 import sys
@@ -464,6 +465,49 @@ SERVICE_NAME = "aktu-circular-bot.service"
 DEFAULT_INTERVAL = 600  # 10 minutes
 
 
+def is_termux() -> bool:
+    return "com.termux" in os.environ.get("PREFIX", "")
+
+
+def install_termux(interval: int) -> None:
+    """Termux has no systemd: write a Termux:Boot script that restarts the bot if it
+    exits, and start it now."""
+    script = Path(__file__).resolve()
+    boot_dir = Path.home() / ".termux" / "boot"
+    boot_dir.mkdir(parents=True, exist_ok=True)
+    boot = boot_dir / "aktu-circular-bot.sh"
+    log_file = script.parent / "bot.log"
+    q = shlex.quote
+    boot.write_text(
+        f"#!{os.environ['PREFIX']}/bin/sh\n"
+        "termux-wake-lock\n"
+        f": > {q(str(log_file))}\n"
+        "while true; do\n"
+        f"    {q(sys.executable)} -u {q(str(script))} --interval {interval} >> {q(str(log_file))} 2>&1\n"
+        "    sleep 30\n"
+        "done\n"
+    )
+    boot.chmod(0o700)
+
+    # Stop an earlier copy so new code and settings take effect.
+    for pattern in (re.escape(boot.name), f"-u .*{re.escape(script.name)} --interval"):
+        try:
+            subprocess.run(["pkill", "-f", "--", pattern], check=False)
+        except FileNotFoundError:
+            print("pkill not found: run 'pkg install procps'.", file=sys.stderr)
+            break
+    time.sleep(1)
+    subprocess.Popen(
+        [str(boot)], start_new_session=True, stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    print(
+        f"Started in the background, checking every {interval}s.\n"
+        f"Boot script: {boot} (needs the Termux:Boot app)\n"
+        f"Watch it:    tail -f {log_file}"
+    )
+
+
 def install_service(interval: int) -> None:
     """Install (or update) a systemd --user service that runs this script forever,
     polling every `interval` seconds, and enable it to survive reboots/logout.
@@ -495,6 +539,10 @@ def install_service(interval: int) -> None:
 
     channels = ", ".join(filter(None, ["Discord" if have_discord else None, "Telegram" if have_telegram else None]))
     print(f"Notification channel(s) enabled: {channels}")
+
+    if is_termux():
+        install_termux(interval)
+        return
 
     script_path = Path(__file__).resolve()
     python_path = sys.executable
@@ -737,7 +785,7 @@ def interactive_setup() -> None:
     if any(os.environ.get(k) for k in ("DISCORD_WEBHOOK_URL", "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID")):
         print("Note: environment variables are set and override the saved values.")
 
-    if yes("\nRun in the background as a systemd service?"):
+    if yes("\nRun in the background and start on boot?"):
         while True:
             minutes = ask("Check every how many minutes?", str(DEFAULT_INTERVAL // 60))
             if minutes.isdigit() and int(minutes) >= 1:
